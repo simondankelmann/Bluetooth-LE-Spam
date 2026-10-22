@@ -12,11 +12,14 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ExpandMore
@@ -94,8 +97,11 @@ fun AdvertisementScreen(
     queueMode: AdvertisementQueueMode,
     isLoadingSets: Boolean,
     advertisementSetLists: List<AdvertisementSetList>,
+    currentlyAdvertisingSets: List<AdvertisementSet>,
+    advertisementStatusRevisions: Map<Int, Int> = emptyMap(),
     revision: Int,
     onPlayClicked: () -> Unit,
+    onEditMultiMode: () -> Unit,
     onQueueModeSelected: (AdvertisementQueueMode) -> Unit,
     onSetRowClicked: (groupIndex: Int, childIndex: Int, AdvertisementSet) -> Unit,
     onSetCheckedChanged: (AdvertisementSet, Boolean) -> Unit,
@@ -130,7 +136,9 @@ fun AdvertisementScreen(
             currentSetSubtitle = currentSetSubtitle,
             queueMode = queueMode,
             onPlayClicked = onPlayClicked,
+            onEditMultiMode = onEditMultiMode,
             onQueueModeSelected = onQueueModeSelected,
+            currentlyAdvertisingSets = currentlyAdvertisingSets,
         )
 
         if (isLoadingSets) {
@@ -144,16 +152,17 @@ fun AdvertisementScreen(
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 advertisementSetLists.forEachIndexed { groupIndex, list ->
-                    // Keys include `revision`: `set`/`list` are plain mutated objects (not Compose
-                    // State), and LazyColumn gives each item its own recomposition scope that a
-                    // `revision++` bump alone doesn't invalidate -- only a key change forces
-                    // Compose to dispose+recreate the row and re-read the mutated field. Without
-                    // this, toggling a checkbox silently updates the model but the checkbox glyph
-                    // stays stale until the group is collapsed/expanded.
-                    item(key = "group-$groupIndex-$revision") {
+                    // Keep LazyColumn item identity stable across status updates so an active
+                    // scroll is not interrupted. `revision` still refreshes the row content for
+                    // the plain mutable model objects used by this screen.
+                    item(key = "group-$groupIndex") {
                         GroupHeaderRow(
                             list = list,
                             expanded = expandedGroups[groupIndex] == true,
+                            revision = revision,
+                            statusRevision = list.advertisementSets.maxOfOrNull {
+                                advertisementStatusRevisions[it.id] ?: 0
+                            } ?: 0,
                             onToggleExpanded = {
                                 expandedGroups[groupIndex] = expandedGroups[groupIndex] != true
                             },
@@ -162,10 +171,12 @@ fun AdvertisementScreen(
                     }
 
                     if (expandedGroups[groupIndex] == true) {
-                        items(list.advertisementSets, key = { "set-$groupIndex-${it.id}-$revision" }) { set ->
+                        items(list.advertisementSets, key = { "set-$groupIndex-${it.id}" }) { set ->
                             val childIndex = list.advertisementSets.indexOf(set)
                             SetRow(
                                 set = set,
+                                revision = revision,
+                                statusRevision = advertisementStatusRevisions[set.id] ?: 0,
                                 onClick = { onSetRowClicked(groupIndex, childIndex, set) },
                                 onCheckedChanged = { checked -> onSetCheckedChanged(set, checked) },
                                 showEditButton = allowCustomSwiftPairNames &&
@@ -190,6 +201,7 @@ fun AdvertisementScreen(
             onDismiss = { editingSwiftPairSet = null },
         )
     }
+
 }
 
 @Composable
@@ -203,7 +215,9 @@ private fun HeaderSection(
     currentSetSubtitle: String,
     queueMode: AdvertisementQueueMode,
     onPlayClicked: () -> Unit,
+    onEditMultiMode: () -> Unit,
     onQueueModeSelected: (AdvertisementQueueMode) -> Unit,
+    currentlyAdvertisingSets: List<AdvertisementSet>,
 ) {
     val composition by rememberLottieComposition(LottieCompositionSpec.RawRes(R.raw.advertisingdevices))
     val progress by animateLottieCompositionAsState(
@@ -215,7 +229,7 @@ private fun HeaderSection(
     Column(modifier = Modifier.padding(16.dp)) {
         if (isAdvertising) {
             StatusBadge(
-                label = "Advertising",
+                label = if (queueMode == AdvertisementQueueMode.ADVERTISEMENT_QUEUE_MODE_MULTI) "Multi Mode" else "Advertising",
                 tone = StatusTone.WARNING,
                 modifier = Modifier.padding(bottom = 8.dp),
             )
@@ -244,28 +258,34 @@ private fun HeaderSection(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            Row {
-                IconButton(onClick = { onQueueModeSelected(AdvertisementQueueMode.ADVERTISEMENT_QUEUE_MODE_LINEAR) }) {
-                    Icon(
-                        imageVector = Icons.Filled.Repeat,
-                        contentDescription = "Linear queue mode",
-                        tint = if (queueMode == AdvertisementQueueMode.ADVERTISEMENT_QUEUE_MODE_LINEAR) {
-                            MaterialTheme.colorScheme.primary
-                        } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant
-                        },
-                    )
-                }
-                IconButton(onClick = { onQueueModeSelected(AdvertisementQueueMode.ADVERTISEMENT_QUEUE_MODE_RANDOM) }) {
-                    Icon(
-                        imageVector = Icons.Filled.Shuffle,
-                        contentDescription = "Random queue mode",
-                        tint = if (queueMode == AdvertisementQueueMode.ADVERTISEMENT_QUEUE_MODE_RANDOM) {
-                            MaterialTheme.colorScheme.primary
-                        } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant
-                        },
-                    )
+            if (queueMode != AdvertisementQueueMode.ADVERTISEMENT_QUEUE_MODE_MULTI) {
+                Row {
+                    IconButton(
+                        onClick = { onQueueModeSelected(AdvertisementQueueMode.ADVERTISEMENT_QUEUE_MODE_LINEAR) },
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Repeat,
+                            contentDescription = "Linear queue mode",
+                            tint = if (queueMode == AdvertisementQueueMode.ADVERTISEMENT_QUEUE_MODE_LINEAR) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                        )
+                    }
+                    IconButton(
+                        onClick = { onQueueModeSelected(AdvertisementQueueMode.ADVERTISEMENT_QUEUE_MODE_RANDOM) },
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Shuffle,
+                            contentDescription = "Random queue mode",
+                            tint = if (queueMode == AdvertisementQueueMode.ADVERTISEMENT_QUEUE_MODE_RANDOM) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                        )
+                    }
                 }
             }
 
@@ -275,29 +295,75 @@ private fun HeaderSection(
                     contentDescription = if (isAdvertising) "Stop advertising" else "Start advertising",
                 )
             }
+            if (queueMode == AdvertisementQueueMode.ADVERTISEMENT_QUEUE_MODE_MULTI) {
+                IconButton(
+                    onClick = onEditMultiMode,
+                    enabled = !isAdvertising,
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Edit,
+                        contentDescription = "Edit Multi Mode lists",
+                    )
+                }
+            }
         }
 
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(top = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Icon(
-                painter = painterResource(target.getDrawableId()),
-                contentDescription = null,
-                modifier = Modifier.size(32.dp),
-            )
-            Column(modifier = Modifier.padding(start = 12.dp)) {
-                if (currentSetTitle == "-") {
-                    PlaceholderBox()
+        if (queueMode == AdvertisementQueueMode.ADVERTISEMENT_QUEUE_MODE_MULTI) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 120.dp)
+                    .verticalScroll(rememberScrollState())
+                    .padding(top = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                if (currentlyAdvertisingSets.isEmpty()) {
+                    Text(
+                        text = if (isAdvertising) "Starting selected lists…" else "No devices currently advertising",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
                 } else {
-                    Text(text = currentSetTitle, style = MaterialTheme.typography.titleSmall)
+                    currentlyAdvertisingSets.forEach { set ->
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                painter = painterResource(set.target.getDrawableId()),
+                                contentDescription = null,
+                                modifier = Modifier.size(24.dp),
+                            )
+                            Column(modifier = Modifier.padding(start = 10.dp)) {
+                                Text(text = set.title, style = MaterialTheme.typography.titleSmall)
+                                Text(
+                                    text = advertisementSetSubtitle(set),
+                                    style = MaterialTheme.typography.bodySmall,
+                                )
+                            }
+                        }
+                    }
                 }
-                if (currentSetSubtitle == "-") {
-                    PlaceholderBox(modifier = Modifier.padding(top = 4.dp))
-                } else {
-                    Text(text = currentSetSubtitle, style = MaterialTheme.typography.bodySmall)
+            }
+        } else {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(
+                    painter = painterResource(target.getDrawableId()),
+                    contentDescription = null,
+                    modifier = Modifier.size(32.dp),
+                )
+                Column(modifier = Modifier.padding(start = 12.dp)) {
+                    if (currentSetTitle == "-") {
+                        PlaceholderBox()
+                    } else {
+                        Text(text = currentSetTitle, style = MaterialTheme.typography.titleSmall)
+                    }
+                    if (currentSetSubtitle == "-") {
+                        PlaceholderBox(modifier = Modifier.padding(top = 4.dp))
+                    } else {
+                        Text(text = currentSetSubtitle, style = MaterialTheme.typography.bodySmall)
+                    }
                 }
             }
         }
@@ -318,9 +384,14 @@ private fun PlaceholderBox(modifier: Modifier = Modifier) {
 private fun GroupHeaderRow(
     list: AdvertisementSetList,
     expanded: Boolean,
+    revision: Int,
+    statusRevision: Int,
     onToggleExpanded: () -> Unit,
     onGroupCheckedChanged: (Boolean) -> Unit,
 ) {
+    // Read the revision without changing this LazyColumn item's identity. The caller uses it to
+    // invalidate the row when the plain mutable advertisement model changes.
+    val observedRevision = revision + statusRevision
     val rotation by animateFloatAsState(targetValue = if (expanded) 180f else 0f, label = "chevron")
     val checkedCount = list.advertisementSets.count { it.isChecked }
     val checkedState = when {
@@ -361,11 +432,16 @@ private fun GroupHeaderRow(
 @Composable
 private fun SetRow(
     set: AdvertisementSet,
+    revision: Int,
+    statusRevision: Int,
     onClick: () -> Unit,
     onCheckedChanged: (Boolean) -> Unit,
     showEditButton: Boolean,
     onEditClicked: () -> Unit,
 ) {
+    // Read the revision without changing this LazyColumn item's identity. The caller uses it to
+    // invalidate the row when the plain mutable advertisement model changes.
+    val observedRevision = revision + statusRevision
     val extendedColors = LocalExtendedColors.current
     val titleColor = when {
         set.currentlyAdvertising && set.advertisementState == AdvertisementState.ADVERTISEMENT_STATE_SUCCEEDED -> extendedColors.success

@@ -18,6 +18,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import de.simon.dankelmann.bluetoothlespam.BleSpamApplication
 import de.simon.dankelmann.bluetoothlespam.Enums.AdvertisementError
+import de.simon.dankelmann.bluetoothlespam.Enums.AdvertisementQueueMode
 import de.simon.dankelmann.bluetoothlespam.Enums.AdvertisementState
 import de.simon.dankelmann.bluetoothlespam.Enums.getDrawableId
 import de.simon.dankelmann.bluetoothlespam.Enums.stringResId
@@ -64,7 +65,9 @@ class AdvertisementForegroundService: IAdvertisementServiceCallback, IAdvertisem
 
         // Setup Callbacks
         val app = applicationContext as BleSpamApplication
-        app.advertisementService.addAdvertisementServiceCallback(this)
+        // Listen through the queue handler so Multi Mode's parallel services update the
+        // notification too, rather than only the primary advertiser service.
+        app.queueHandler.addAdvertisementServiceCallback(this)
         app.queueHandler.addAdvertisementQueueHandlerCallback(this)
     }
 
@@ -83,7 +86,7 @@ class AdvertisementForegroundService: IAdvertisementServiceCallback, IAdvertisem
 
     override fun onDestroy() {
         val app = applicationContext as BleSpamApplication
-        app.advertisementService.removeAdvertisementServiceCallback(this)
+        app.queueHandler.removeAdvertisementServiceCallback(this)
         app.queueHandler.removeAdvertisementQueueHandlerCallback(this)
 
         super.onDestroy()
@@ -126,14 +129,21 @@ class AdvertisementForegroundService: IAdvertisementServiceCallback, IAdvertisem
         }
 
         // Views for Custom Layout
+        val isMultiMode = app.queueHandler.getAdvertisementQueueMode() == AdvertisementQueueMode.ADVERTISEMENT_QUEUE_MODE_MULTI
+        val multiSummary = "Spamming across all selected lists"
         notificationView.setTextViewText(
             R.id.advertisementForegroundServiceNotificationTitleTextView,
-            advertisementSet?.title ?: ""
+            if (isMultiMode) "Multi Mode" else advertisementSet?.title.orEmpty()
         )
-        advertisementSet?.type?.stringResId()?.let { resId ->
+        if (!isMultiMode) advertisementSet?.type?.stringResId()?.let { resId ->
             notificationView.setTextViewText(
                 R.id.advertisementForegroundServiceNotificationSubTitleTextView,
                 getString(resId)
+            )
+        } else {
+            notificationView.setTextViewText(
+                R.id.advertisementForegroundServiceNotificationSubTitleTextView,
+                multiSummary
             )
         }
         notificationView.setImageViewResource(
@@ -226,13 +236,26 @@ class AdvertisementForegroundService: IAdvertisementServiceCallback, IAdvertisem
         )
 
         val appName = getString(R.string.app_name)
-        val contentText = advertisementSet?.title ?: appName
+        val contentText = if (isMultiMode) {
+            "Spamming across all selected lists"
+        } else {
+            advertisementSet?.title ?: appName
+        }
 
         return NotificationCompat.Builder(this, _channelId)
             .setContentTitle(appName)
             .setContentText(contentText)
             .setSmallIcon(R.drawable.bluetooth)
             .setContentIntent(pendingIntentTargeted)
+            // Keep platform notification actions available when Android collapses or temporarily
+            // drops the custom RemoteViews during a pause/resume update. The same PendingIntents
+            // are also attached to the custom image buttons below.
+            .addAction(
+                toggleImageSrc,
+                if (app.queueHandler.isActive()) "Pause" else "Resume",
+                pendingToggleSwitchIntent,
+            )
+            .addAction(R.drawable.stop, "Stop", pendingStopSwitchIntent)
             .setStyle(NotificationCompat.DecoratedCustomViewStyle())
             .setChannelId(_channelId)
             .setOngoing(true)
@@ -247,6 +270,23 @@ class AdvertisementForegroundService: IAdvertisementServiceCallback, IAdvertisem
         val notification = createNotification(advertisementSet)
         val notificationManager = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
         notificationManager.notify(NOTIFICATION_ID, notification)
+    }
+
+    /**
+     * Multi Mode has several advertisers and therefore produces a callback for every list on
+     * every interval. The notification is intentionally a mode/status indicator, not a live log
+     * of each advertiser. Rebuilding its RemoteViews for every callback makes Android repeatedly
+     * rebind the custom layout, which causes the action buttons to flicker or temporarily vanish.
+     */
+    private fun updateNotificationForStateChange(advertisementSet: AdvertisementSet? = _currentAdvertisementSet) {
+        updateNotification(advertisementSet)
+    }
+
+    private fun updateNotificationForAdvertisementEvent(advertisementSet: AdvertisementSet?) {
+        val app = applicationContext as BleSpamApplication
+        if (app.queueHandler.getAdvertisementQueueMode() != AdvertisementQueueMode.ADVERTISEMENT_QUEUE_MODE_MULTI) {
+            updateNotification(advertisementSet)
+        }
     }
 
     // Button Handlers
@@ -267,29 +307,29 @@ class AdvertisementForegroundService: IAdvertisementServiceCallback, IAdvertisem
     // Advertisement Service Callbacks
     override fun onAdvertisementSetStart(advertisementSet: AdvertisementSet?) {
         _currentAdvertisementSet = advertisementSet
-        updateNotification(advertisementSet)
+        updateNotificationForAdvertisementEvent(advertisementSet)
     }
 
     override fun onAdvertisementSetStop(advertisementSet: AdvertisementSet?) {
         _currentAdvertisementSet = advertisementSet
-        updateNotification(advertisementSet)
+        updateNotificationForAdvertisementEvent(advertisementSet)
     }
 
     override fun onAdvertisementSetSucceeded(advertisementSet: AdvertisementSet?) {
         _currentAdvertisementSet = advertisementSet
-        updateNotification(advertisementSet)
+        updateNotificationForAdvertisementEvent(advertisementSet)
     }
 
     override fun onAdvertisementSetFailed(advertisementSet: AdvertisementSet?, advertisementError: AdvertisementError) {
         _currentAdvertisementSet = advertisementSet
-        updateNotification(advertisementSet)
+        updateNotificationForAdvertisementEvent(advertisementSet)
     }
 
     override fun onQueueHandlerActivated() {
-        updateNotification(_currentAdvertisementSet)
+        updateNotificationForStateChange()
     }
 
     override fun onQueueHandlerDeactivated() {
-        updateNotification(_currentAdvertisementSet)
+        updateNotificationForStateChange()
     }
 }

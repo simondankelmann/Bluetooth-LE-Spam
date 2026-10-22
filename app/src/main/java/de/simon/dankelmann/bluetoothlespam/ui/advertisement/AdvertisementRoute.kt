@@ -9,6 +9,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.livedata.observeAsState
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -39,7 +40,9 @@ private const val LOG_TAG = "AdvertisementRoute"
 
 /** Route entry point (plan §6 step 4) — owns the business logic `AdvertisementFragment` used to own. */
 @Composable
-fun AdvertisementRoute() {
+fun AdvertisementRoute(
+    onEditMultiMode: () -> Unit = {},
+) {
     val context = LocalContext.current
     val viewModel: AdvertisementViewModel = viewModel()
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -51,21 +54,40 @@ fun AdvertisementRoute() {
 
     var advertisementSetLists by remember { mutableStateOf<List<AdvertisementSetList>>(emptyList()) }
     var revision by remember { mutableIntStateOf(0) }
+    val advertisementStatusRevisions = remember { mutableStateMapOf<Int, Int>() }
+    val lastAdvertisementStatuses = remember { mutableMapOf<Int, String>() }
+    val activeAdvertisementSets = remember { mutableSetOf<AdvertisementSet>() }
+    val pendingMultiAdvertisementSets = remember { mutableSetOf<AdvertisementSet>() }
+    val awaitingMultiCycleStart = remember { booleanArrayOf(false) }
 
-    fun highlightCurrentAdvertisementSet(currentAdvertisementSet: AdvertisementSet, advertisementState: AdvertisementState) {
-        advertisementSetLists.forEach { advertisementList ->
-            advertisementList.currentlyAdvertising = false
-            advertisementList.advertisementSets.forEach { advertisementSet ->
-                if (advertisementSet == currentAdvertisementSet) {
-                    advertisementSet.advertisementState = advertisementState
-                    advertisementSet.currentlyAdvertising = true
-                    advertisementList.currentlyAdvertising = true
-                } else {
-                    advertisementSet.currentlyAdvertising = false
-                }
+    fun refreshAdvertisementStatuses(changedSets: Set<AdvertisementSet>) {
+        if (changedSets.isEmpty()) return
+
+        changedSets.forEach { advertisementSet ->
+            advertisementSet.currentlyAdvertising = activeAdvertisementSets.contains(advertisementSet)
+            val status = "${advertisementSet.currentlyAdvertising}:${advertisementSet.advertisementState}"
+            if (lastAdvertisementStatuses[advertisementSet.id] != status) {
+                lastAdvertisementStatuses[advertisementSet.id] = status
+                advertisementStatusRevisions[advertisementSet.id] =
+                    (advertisementStatusRevisions[advertisementSet.id] ?: 0) + 1
             }
         }
-        revision++
+
+        // Avoid scanning every device row on every Bluetooth callback. Only groups containing
+        // an affected row need their aggregate advertising indicator recalculated.
+        advertisementSetLists.forEach { advertisementList ->
+            if (advertisementList.advertisementSets.any(changedSets::contains)) {
+                advertisementList.currentlyAdvertising = advertisementList.advertisementSets.any { it.currentlyAdvertising }
+            }
+        }
+    }
+
+    fun highlightCurrentAdvertisementSet(currentAdvertisementSet: AdvertisementSet, advertisementState: AdvertisementState) {
+        val previouslyActive = activeAdvertisementSets.toSet()
+        activeAdvertisementSets.clear()
+        activeAdvertisementSets.add(currentAdvertisementSet)
+        currentAdvertisementSet.advertisementState = advertisementState
+        refreshAdvertisementStatuses(previouslyActive + currentAdvertisementSet)
     }
 
     val callback = remember {
@@ -76,24 +98,41 @@ fun AdvertisementRoute() {
                     viewModel.target.value = advertisementSet.target
                     viewModel.advertisementSetTitle.value = advertisementSet.title
                     viewModel.advertisementSetSubTitle.value = advertisementSetSubtitle(advertisementSet)
-                    highlightCurrentAdvertisementSet(advertisementSet, AdvertisementState.ADVERTISEMENT_STATE_STARTED)
+                    if ((context.applicationContext as BleSpamApplication).queueHandler.getAdvertisementQueueMode() == AdvertisementQueueMode.ADVERTISEMENT_QUEUE_MODE_MULTI) {
+                        if (awaitingMultiCycleStart[0]) {
+                            pendingMultiAdvertisementSets.add(advertisementSet)
+                        } else {
+                            activeAdvertisementSets.add(advertisementSet)
+                        }
+                        advertisementSet.advertisementState = AdvertisementState.ADVERTISEMENT_STATE_STARTED
+                        refreshAdvertisementStatuses(setOf(advertisementSet))
+                    } else {
+                        highlightCurrentAdvertisementSet(advertisementSet, AdvertisementState.ADVERTISEMENT_STATE_STARTED)
+                    }
                 }
             }
 
             override fun onAdvertisementSetStop(advertisementSet: AdvertisementSet?) {
                 Log.d(LOG_TAG, "onAdvertisementSetStop")
+                // Multi Mode replaces the whole visible set atomically on the first
+                // start of the next cycle, so old-cycle stop callbacks do not need
+                // to mutate the list.
             }
 
             override fun onAdvertisementSetSucceeded(advertisementSet: AdvertisementSet?) {
                 if (advertisementSet != null) {
-                    highlightCurrentAdvertisementSet(advertisementSet, AdvertisementState.ADVERTISEMENT_STATE_SUCCEEDED)
+                    advertisementSet.advertisementState = AdvertisementState.ADVERTISEMENT_STATE_SUCCEEDED
+                    refreshAdvertisementStatuses(setOf(advertisementSet))
                 }
             }
 
             override fun onAdvertisementSetFailed(advertisementSet: AdvertisementSet?, advertisementError: AdvertisementError) {
                 if (advertisementSet != null) {
-                    highlightCurrentAdvertisementSet(advertisementSet, AdvertisementState.ADVERTISEMENT_STATE_FAILED)
-                    Toast.makeText(context, "Advertisement Failed: $advertisementError", Toast.LENGTH_SHORT).show()
+                    advertisementSet.advertisementState = AdvertisementState.ADVERTISEMENT_STATE_FAILED
+                    refreshAdvertisementStatuses(setOf(advertisementSet))
+                    if ((context.applicationContext as BleSpamApplication).queueHandler.getAdvertisementQueueMode() != AdvertisementQueueMode.ADVERTISEMENT_QUEUE_MODE_MULTI) {
+                        Toast.makeText(context, "Advertisement Failed: $advertisementError", Toast.LENGTH_SHORT).show()
+                    }
                 }
             }
 
@@ -105,6 +144,29 @@ fun AdvertisementRoute() {
             override fun onQueueHandlerDeactivated() {
                 Log.d(LOG_TAG, "onQueueHandlerDeactivated")
                 viewModel.isAdvertising.value = false
+                awaitingMultiCycleStart[0] = false
+                pendingMultiAdvertisementSets.clear()
+                val previouslyActive = activeAdvertisementSets.toSet()
+                activeAdvertisementSets.clear()
+                refreshAdvertisementStatuses(previouslyActive)
+            }
+
+            override fun onMultiCycleStarted() {
+                // Keep the previous rows visible while the next cycle starts arrive.
+                awaitingMultiCycleStart[0] = true
+                pendingMultiAdvertisementSets.clear()
+            }
+
+            override fun onMultiCycleReady() {
+                if (awaitingMultiCycleStart[0]) {
+                    val previouslyActive = activeAdvertisementSets.toSet()
+                    activeAdvertisementSets.clear()
+                    activeAdvertisementSets.addAll(pendingMultiAdvertisementSets)
+                    val changedSets = previouslyActive + activeAdvertisementSets
+                    pendingMultiAdvertisementSets.clear()
+                    awaitingMultiCycleStart[0] = false
+                    refreshAdvertisementStatuses(changedSets)
+                }
             }
 
             override fun onAdvertisementSetCollectionChanged() {
@@ -115,6 +177,8 @@ fun AdvertisementRoute() {
                 viewModel.advertisementSetCollectionSubTitle.value = advertisementSetCollectionSubTitle(collection)
                 viewModel.advertisementSetCollectionHint.value = advertisementSetCollectionHint(collection)
                 advertisementSetLists = collection.advertisementSetLists.toList()
+                advertisementStatusRevisions.clear()
+                lastAdvertisementStatuses.clear()
                 revision++
             }
         }
@@ -172,8 +236,13 @@ fun AdvertisementRoute() {
         queueMode = queueMode ?: AdvertisementQueueMode.ADVERTISEMENT_QUEUE_MODE_RANDOM,
         isLoadingSets = isLoadingSets == true,
         advertisementSetLists = advertisementSetLists,
+        currentlyAdvertisingSets = advertisementSetLists
+            .flatMap { it.advertisementSets }
+            .filter { it.currentlyAdvertising },
+        advertisementStatusRevisions = advertisementStatusRevisions,
         revision = revision,
         onPlayClicked = { onPlayButtonClicked(context, viewModel) },
+            onEditMultiMode = onEditMultiMode,
         onQueueModeSelected = { mode -> setAdvertisementQueueMode(context, viewModel, mode) },
         onSetRowClicked = { groupIndex, childIndex, set ->
             (context.applicationContext as BleSpamApplication).queueHandler.setSelectedAdvertisementSet(groupIndex, childIndex)
@@ -207,8 +276,12 @@ private fun onPlayButtonClicked(context: Context, viewModel: AdvertisementViewMo
 }
 
 private fun setAdvertisementQueueMode(context: Context, viewModel: AdvertisementViewModel, mode: AdvertisementQueueMode) {
-    (context.applicationContext as BleSpamApplication).queueHandler.setAdvertisementQueueMode(mode)
-    viewModel.advertisementQueueMode.value = mode
+    val queue = (context.applicationContext as BleSpamApplication).queueHandler
+    if (queue.isActive() && queue.getAdvertisementQueueMode() == AdvertisementQueueMode.ADVERTISEMENT_QUEUE_MODE_MULTI) {
+        return
+    }
+    queue.setAdvertisementQueueMode(mode)
+    viewModel.advertisementQueueMode.value = queue.getAdvertisementQueueMode()
 }
 
 private fun advertisementSetCollectionSubTitle(advertisementSetCollection: AdvertisementSetCollection): String {

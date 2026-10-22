@@ -29,6 +29,7 @@ import kotlinx.coroutines.withContext
 fun AdvertisementCollectionRoute(
     onNavigateToAdvertisement: () -> Unit,
     onCreateCustomGroup: () -> Unit,
+    onNavigateToMultiMode: () -> Unit,
 ) {
     val context = LocalContext.current
     var customGroups by remember { mutableStateOf<List<AdvertisementSetCollectionEntity>>(emptyList()) }
@@ -51,6 +52,29 @@ fun AdvertisementCollectionRoute(
             )
         },
         onAddClicked = onCreateCustomGroup,
+        onMultiModeClicked = onNavigateToMultiMode,
+    )
+}
+
+@Composable
+fun AdvertisementMultiModeRoute(
+    onBack: () -> Unit,
+    onNavigateToAdvertisement: () -> Unit,
+) {
+    val context = LocalContext.current
+    MultiModeSetupScreen(
+        onBack = onBack,
+        onStart = { types, startSpacingMillis ->
+            (context.applicationContext as BleSpamApplication).queueHandler
+                .setMultiStartSpacing(startSpacingMillis)
+            navigateToAdvertisementWithType(
+                context,
+                types,
+                "Multi Mode",
+                onNavigateToAdvertisement,
+                AdvertisementQueueMode.ADVERTISEMENT_QUEUE_MODE_MULTI,
+            )
+        },
     )
 }
 
@@ -68,6 +92,7 @@ private fun launchCustomGroup(context: Context, groupId: Int, onNavigateToAdvert
         Handler(Looper.getMainLooper()).post {
             app.queueHandler.apply {
                 deactivate(context)
+                setAdvertisementQueueMode(AdvertisementQueueMode.ADVERTISEMENT_QUEUE_MODE_RANDOM)
                 setAdvertisementSetCollection(collection)
             }
             onNavigateToAdvertisement()
@@ -115,10 +140,6 @@ private fun buildAdvertisementCollectionItems(
             distanceLabel = meta.distanceLabel,
             iconRes = meta.iconRes,
             onClick = {
-                if (definition.title == "Kitchen Sink Collection") {
-                    (context.applicationContext as BleSpamApplication).queueHandler
-                        .setAdvertisementQueueMode(AdvertisementQueueMode.ADVERTISEMENT_QUEUE_MODE_RANDOM)
-                }
                 navigateWithType(definition.types, definition.title)
             },
         )
@@ -137,6 +158,7 @@ private fun navigateToAdvertisementWithType(
     advertisementSetTypes: List<AdvertisementSetType>,
     advertisementSetCollectionTitle: String,
     onNavigateToAdvertisement: () -> Unit,
+    queueMode: AdvertisementQueueMode = AdvertisementQueueMode.ADVERTISEMENT_QUEUE_MODE_RANDOM,
 ) {
     val app = context.applicationContext as BleSpamApplication
     val advertisementSetCollection =
@@ -145,6 +167,7 @@ private fun navigateToAdvertisementWithType(
 
     app.queueHandler.apply {
         deactivate(context)
+        setAdvertisementQueueMode(queueMode)
         setAdvertisementSetCollection(advertisementSetCollection)
     }
     onNavigateToAdvertisement()

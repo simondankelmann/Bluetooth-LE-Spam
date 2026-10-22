@@ -48,6 +48,13 @@ End of life services are:
   
 You can send BLE advertisements for all services or for selected targets only.
 
+The collection selection screen also provides a clearly labeled **Multi Mode** card. Open it,
+read or skip the short tutorial, then expand the databases and select their lists. Lists can
+target different platforms—for example, an Android Fast Pair list and an Apple/iOS Continuity
+list can run at the same time. Tap **Start Multi Mode** to advertise one item from every chosen
+list concurrently, advancing each list on the configured queue interval. The number of
+simultaneous advertisers is limited by the Android device's BLE advertising support.
+
 </details>
 
 <details >

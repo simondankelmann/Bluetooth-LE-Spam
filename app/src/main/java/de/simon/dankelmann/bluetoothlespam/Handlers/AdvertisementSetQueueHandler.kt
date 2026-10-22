@@ -13,7 +13,9 @@ import de.simon.dankelmann.bluetoothlespam.AdvertisementSetGenerators.Continuity
 import de.simon.dankelmann.bluetoothlespam.Enums.AdvertisementError
 import de.simon.dankelmann.bluetoothlespam.Enums.AdvertisementQueueMode
 import de.simon.dankelmann.bluetoothlespam.Enums.AdvertisementSetType
+import de.simon.dankelmann.bluetoothlespam.Enums.TxPowerLevel
 import de.simon.dankelmann.bluetoothlespam.Helpers.QueueHandlerHelpers
+import de.simon.dankelmann.bluetoothlespam.Helpers.BluetoothHelpers
 import de.simon.dankelmann.bluetoothlespam.Interfaces.Callbacks.IAdvertisementServiceCallback
 import de.simon.dankelmann.bluetoothlespam.Interfaces.Callbacks.IAdvertisementSetQueueHandlerCallback
 import de.simon.dankelmann.bluetoothlespam.Interfaces.Services.IAdvertisementService
@@ -37,6 +39,17 @@ class AdvertisementSetQueueHandler(
     adService: IAdvertisementService,
 ) : IAdvertisementServiceCallback {
 
+    private class MultiAdvertiser(
+        val service: IAdvertisementService,
+        val callback: IAdvertisementServiceCallback,
+        val cycleToken: Int,
+    ) {
+        var stopHandled = false
+        var onStopped: (() -> Unit)? = null
+        var startAttempts = 0
+        var retryScheduled = false
+    }
+
     private var _logTag = "AdvertisementSetQueueHandler"
 
     private var _advertisementService: IAdvertisementService = adService
@@ -45,6 +58,7 @@ class AdvertisementSetQueueHandler(
     private var _advertisementSetCollection: AdvertisementSetCollection =
         AdvertisementSetCollection()
     private var _intervalMillis: Long = QueueHandlerHelpers.getInterval(context)
+    private var _txPowerLevel: TxPowerLevel? = null
 
     // Callbacks to listen to events of the underlying advertisement service
     private var _advertisementServiceCallbacks:MutableList<IAdvertisementServiceCallback> = mutableListOf()
@@ -55,6 +69,10 @@ class AdvertisementSetQueueHandler(
     private var _currentAdvertisementSet: AdvertisementSet? = null
     private var _currentAdvertisementSetListIndex = 0
     private var _currentAdvertisementSetIndex = 0
+    private val _multiAdvertisementServices = mutableListOf<MultiAdvertiser>()
+    private val _multiListIndices = mutableMapOf<Int, Int>()
+    private var _multiCycleToken = 0
+    private var _multiStartSpacingMillis = 0L
 
     init {
         _advertisementService.addAdvertisementServiceCallback(this)
@@ -65,6 +83,15 @@ class AdvertisementSetQueueHandler(
     }
 
     fun setAdvertisementQueueMode(advertisementQueueMode: AdvertisementQueueMode){
+        // A running Multi Mode cycle must finish in Multi Mode. Changing this enum while the
+        // parallel advertisers are alive makes the UI/notification switch to single-queue logic
+        // while the old advertisers continue running.
+        if (_active &&
+            _advertisementQueueMode == AdvertisementQueueMode.ADVERTISEMENT_QUEUE_MODE_MULTI &&
+            advertisementQueueMode != AdvertisementQueueMode.ADVERTISEMENT_QUEUE_MODE_MULTI
+        ) {
+            return
+        }
         _advertisementQueueMode = advertisementQueueMode
     }
 
@@ -77,6 +104,18 @@ class AdvertisementSetQueueHandler(
             _intervalMillis = milliseconds
         }
     }
+
+    fun setMultiStartSpacing(milliseconds: Long) {
+        _multiStartSpacingMillis = milliseconds.coerceIn(0L, MAX_MULTI_START_SPACING_MILLIS)
+    }
+
+    fun setTxPowerLevel(txPowerLevel: TxPowerLevel) {
+        _txPowerLevel = txPowerLevel
+        _advertisementService.setTxPowerLevel(txPowerLevel)
+        _multiAdvertisementServices.forEach { it.service.setTxPowerLevel(txPowerLevel) }
+    }
+
+    fun getTxPowerLevel(): TxPowerLevel = _txPowerLevel ?: _advertisementService.getTxPowerLevel()
 
     fun setAdvertisementService(advertisementService: IAdvertisementService) {
         _advertisementService.removeAdvertisementServiceCallback(this)
@@ -102,6 +141,7 @@ class AdvertisementSetQueueHandler(
         _currentAdvertisementSet= null
         _currentAdvertisementSetListIndex = 0
         _currentAdvertisementSetIndex = 0
+        _multiListIndices.clear()
 
         // Callers must invoke this from the main thread (matches every existing call site) since
         // listeners (e.g. AdvertisementRoute) update Compose/LiveData state directly here.
@@ -197,11 +237,19 @@ class AdvertisementSetQueueHandler(
                 Log.e(_logTag, "Failed to call onQueueHandlerActivated: ${e.message}")
             }
         }
-        advertiseNextAdvertisementSet()
+        if (_advertisementQueueMode == AdvertisementQueueMode.ADVERTISEMENT_QUEUE_MODE_MULTI) {
+            advertiseNextMultiCycle(context)
+        } else {
+            advertiseNextAdvertisementSet()
+        }
     }
 
     fun deactivate(context: Context, stopService: Boolean = false) {
         _active = false
+        _multiCycleToken++
+        _multiHandler.removeCallbacksAndMessages(null)
+        stopCurrentMultiAdvertisers()
+        _multiAdvertisementServices.clear()
 
         _advertisementService.stopAdvertisement()
 
@@ -238,6 +286,209 @@ class AdvertisementSetQueueHandler(
                 Log.d(_logTag, "Skipping unchecked advertisement set: ${nextSet.title}")
                 onAdvertisementSucceeded()
             }
+        }
+    }
+
+    /** Starts one checked item from every checked list at the same time. */
+    private fun advertiseNextMultiCycle(context: Context) {
+        if (!_active || _advertisementQueueMode != AdvertisementQueueMode.ADVERTISEMENT_QUEUE_MODE_MULTI) return
+
+        val cycleToken = ++_multiCycleToken
+        stopCurrentMultiAdvertisers {
+            if (_active &&
+                _advertisementQueueMode == AdvertisementQueueMode.ADVERTISEMENT_QUEUE_MODE_MULTI &&
+                cycleToken == _multiCycleToken
+            ) {
+                startMultiCycle(context, cycleToken)
+            }
+        }
+    }
+
+    private fun startMultiCycle(context: Context, cycleToken: Int) {
+        if (!_active || cycleToken != _multiCycleToken) return
+
+        val selectedSets = _advertisementSetCollection.advertisementSetLists.mapIndexedNotNull { listIndex, list ->
+            val checked = list.advertisementSets.filter { it.isChecked }
+            if (checked.isEmpty()) return@mapIndexedNotNull null
+
+            val selectedIndex = if (_advertisementQueueMode == AdvertisementQueueMode.ADVERTISEMENT_QUEUE_MODE_RANDOM) {
+                Random.nextInt(checked.size)
+            } else {
+                val next = _multiListIndices[listIndex] ?: 0
+                _multiListIndices[listIndex] = (next + 1) % checked.size
+                next % checked.size
+            }
+            prepareAdvertisementSet(checked[selectedIndex])
+        }
+
+        _advertisementQueueHandlerCallbacks.forEach { callback ->
+            try { callback.onMultiCycleStarted() } catch (e: Exception) {
+                Log.e(_logTag, "Failed to call onMultiCycleStarted: ${e.message}")
+            }
+        }
+
+        if (selectedSets.isEmpty()) {
+            _advertisementQueueHandlerCallbacks.forEach { callback ->
+                try { callback.onMultiCycleReady() } catch (e: Exception) {
+                    Log.e(_logTag, "Failed to call onMultiCycleReady: ${e.message}")
+                }
+            }
+            return
+        }
+
+        selectedSets.forEachIndexed { index, set ->
+            val service = BluetoothHelpers.getAdvertisementService(context)
+            _txPowerLevel?.let { service.setTxPowerLevel(it) }
+            lateinit var advertiser: MultiAdvertiser
+            val callback = object : IAdvertisementServiceCallback {
+                override fun onAdvertisementSetStart(advertisementSet: AdvertisementSet?) {
+                    if (advertiser.cycleToken == _multiCycleToken) forwardMultiStart(advertisementSet)
+                }
+                override fun onAdvertisementSetStop(advertisementSet: AdvertisementSet?) {
+                    if (advertiser.cycleToken == _multiCycleToken) forwardMultiStop(advertisementSet)
+                    advertiser.onStopped?.invoke()
+                }
+                override fun onAdvertisementSetSucceeded(advertisementSet: AdvertisementSet?) {
+                    if (advertiser.cycleToken == _multiCycleToken) forwardMultiSuccess(advertisementSet)
+                }
+                override fun onAdvertisementSetFailed(advertisementSet: AdvertisementSet?, advertisementError: AdvertisementError) {
+                    if (advertiser.cycleToken != _multiCycleToken) return
+
+                    // A phone can reject a burst of parallel starts while it is still
+                    // allocating advertising slots. Keep that item queued only for the
+                    // capacity-specific error; other errors are not transient.
+                    if (advertisementError == AdvertisementError.ADVERTISE_FAILED_TOO_MANY_ADVERTISERS) {
+                        scheduleMultiAdvertiserRetry(advertiser, set)
+                    } else {
+                        forwardMultiFailure(advertisementSet, advertisementError)
+                    }
+                }
+            }
+            advertiser = MultiAdvertiser(service, callback, cycleToken)
+            service.addAdvertisementServiceCallback(callback)
+            _multiAdvertisementServices.add(advertiser)
+
+            // Stagger requests slightly so slower Bluetooth stacks can allocate each
+            // advertising slot before the next request arrives.
+            _multiHandler.postDelayed({
+                if (advertiser.cycleToken == _multiCycleToken && _active) {
+                    startMultiAdvertiser(advertiser, set)
+                }
+            }, index * _multiStartSpacingMillis)
+        }
+
+        _multiHandler.postDelayed({
+            if (_active && cycleToken == _multiCycleToken) {
+                _advertisementQueueHandlerCallbacks.forEach { callback ->
+                    try { callback.onMultiCycleReady() } catch (e: Exception) {
+                        Log.e(_logTag, "Failed to call onMultiCycleReady: ${e.message}")
+                    }
+                }
+            }
+        }, ((selectedSets.size - 1) * _multiStartSpacingMillis) + MULTI_STATUS_SETTLE_MILLIS)
+
+        _multiHandler.postDelayed({
+            if (_active &&
+                _advertisementQueueMode == AdvertisementQueueMode.ADVERTISEMENT_QUEUE_MODE_MULTI &&
+                cycleToken == _multiCycleToken
+            ) advertiseNextMultiCycle(context)
+        }, _intervalMillis)
+    }
+
+    private val _multiHandler = Handler(Looper.getMainLooper())
+
+    private companion object {
+        const val MAX_MULTI_START_SPACING_MILLIS = 500L
+        const val MULTI_RETRY_DELAY_MILLIS = 500L
+        const val MULTI_MAX_START_ATTEMPTS = 5
+        const val MULTI_STATUS_SETTLE_MILLIS = 5L
+    }
+
+    private fun startMultiAdvertiser(
+        advertiser: MultiAdvertiser,
+        set: AdvertisementSet,
+    ) {
+        if (!_active || advertiser.cycleToken != _multiCycleToken || advertiser.stopHandled) return
+        advertiser.retryScheduled = false
+        advertiser.startAttempts++
+        advertiser.service.startAdvertisement(set)
+    }
+
+    private fun scheduleMultiAdvertiserRetry(
+        advertiser: MultiAdvertiser,
+        set: AdvertisementSet,
+    ) {
+        if (advertiser.retryScheduled || advertiser.stopHandled) return
+        if (advertiser.startAttempts >= MULTI_MAX_START_ATTEMPTS) {
+            forwardMultiFailure(set, AdvertisementError.ADVERTISE_FAILED_TOO_MANY_ADVERTISERS)
+            return
+        }
+
+        advertiser.retryScheduled = true
+        _multiHandler.postDelayed({
+            startMultiAdvertiser(advertiser, set)
+        }, MULTI_RETRY_DELAY_MILLIS)
+    }
+
+    /** Stops the current advertisers and waits for Android's stop callbacks before restarting. */
+    private fun stopCurrentMultiAdvertisers(onComplete: (() -> Unit)? = null) {
+        val advertisers = _multiAdvertisementServices.toList()
+        _multiAdvertisementServices.clear()
+        if (advertisers.isEmpty()) {
+            onComplete?.invoke()
+            return
+        }
+
+        var remaining = advertisers.size
+        var completed = false
+        fun completeOne(advertiser: MultiAdvertiser) {
+            if (advertiser.stopHandled) return
+            advertiser.stopHandled = true
+            advertiser.service.removeAdvertisementServiceCallback(advertiser.callback)
+            remaining--
+            if (remaining == 0 && !completed) {
+                completed = true
+                onComplete?.invoke()
+            }
+        }
+
+        advertisers.forEach { advertiser ->
+            advertiser.onStopped = { completeOne(advertiser) }
+            advertiser.service.stopAdvertisement()
+        }
+
+        // Some adapters do not deliver a stop callback when an advertiser failed to start.
+        // Do not block the next cycle forever in that case.
+        _multiHandler.postDelayed({
+            if (!completed) {
+                completed = true
+                advertisers.forEach { completeOne(it) }
+                onComplete?.invoke()
+            }
+        }, 1000L)
+    }
+
+    private fun forwardMultiStart(set: AdvertisementSet?) {
+        _advertisementServiceCallbacks.forEach { callback ->
+            try { callback.onAdvertisementSetStart(set) } catch (e: Exception) { Log.e(_logTag, "Error in multi start callback", e) }
+        }
+    }
+
+    private fun forwardMultiStop(set: AdvertisementSet?) {
+        _advertisementServiceCallbacks.forEach { callback ->
+            try { callback.onAdvertisementSetStop(set) } catch (e: Exception) { Log.e(_logTag, "Error in multi stop callback", e) }
+        }
+    }
+
+    private fun forwardMultiSuccess(set: AdvertisementSet?) {
+        _advertisementServiceCallbacks.forEach { callback ->
+            try { callback.onAdvertisementSetSucceeded(set) } catch (e: Exception) { Log.e(_logTag, "Error in multi success callback", e) }
+        }
+    }
+
+    private fun forwardMultiFailure(set: AdvertisementSet?, error: AdvertisementError) {
+        _advertisementServiceCallbacks.forEach { callback ->
+            try { callback.onAdvertisementSetFailed(set, error) } catch (e: Exception) { Log.e(_logTag, "Error in multi failure callback", e) }
         }
     }
 
@@ -335,6 +586,8 @@ class AdvertisementSetQueueHandler(
                     // If no checked items, do nothing
                 }
             }
+
+            AdvertisementQueueMode.ADVERTISEMENT_QUEUE_MODE_MULTI -> Unit
         }
     }
 
