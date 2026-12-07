@@ -22,6 +22,8 @@ class FastPairNonProductionAdvertisementSetGenerator:IAdvertisementSetGenerator{
     // https://github.com/Flipper-XFW/Xtreme-Firmware/blob/dev/applications/external/ble_spam/protocols/fastpair.c
 
     val _genuineDeviceIds = mapOf(
+
+        
         "000007" to "Android Auto",
         "070000" to "Android Auto 2",
         "00000A" to "Anti-Spoof Test",
@@ -46,6 +48,10 @@ class FastPairNonProductionAdvertisementSetGenerator:IAdvertisementSetGenerator{
         "00B727" to "Smart Controller 1",
         "00F7D4" to "Smart Setup",
         "F00400" to "T10",
+        "7C6CDB" to "Obama",
+        "005EF9" to "Ryanair",
+        "E2106F" to "FBI",
+        "B37A62" to "Tesla",
         "00000D" to "Test 00000D",
         "000035" to "Test 000035",
         "350000" to "Test 000035 2",
